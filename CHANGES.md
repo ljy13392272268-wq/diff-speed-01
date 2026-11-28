@@ -298,3 +298,114 @@ value one past the end.
 | the input that hangs round 2's entry (`"\ncddcbabb\r\n"` vs `"acbdcb\n\rdd"`) | answers, byte-identical to the reference |
 | two runs of `main.ts` | identical byte for byte |
 | repository size | 6 files, 53,028 bytes, against the 1 MiB cap |
+
+# Round 4 (2026-11-29): the search stops computing the diagonals that cannot reach the end
+
+Round 3 left the search at 204 ms of a 333 ms solve, and the compiler work already squeezed out of it. This round
+goes at the search itself, and at nothing else: the script it produces is unchanged, and the only thing bought is
+CPU time.
+
+## Where round 3's time was going (4 practice cases, one process, cold)
+
+| phase | round 3 |
+| --- | --- |
+| intern | 75.2 ms |
+| search | 204.3 ms |
+| collectChanges + buildHunks | 18.0 ms |
+| writePatch | 35.3 ms |
+| solve() total | 333.1 ms |
+
+The same process, warm (three more passes): intern 62.5, search 110.3, changes 8.0, patch 20.9 ms.
+
+- `--always-sparkplug` 0.637 s, default 0.599 s, `--no-opt` 2.35 s: the optimiser is worth about 6%, so the search
+  is bound by memory and not by arithmetic.
+- `--trace-opt`/`--trace-deopt` found one real deoptimisation: `round`, bytecode offset 1155, the `nx++` inside the
+  `j = d` branch's snake ("Insufficient type feedback for unary operation"), plus "wrong map" in `intern` and
+  "Insufficient type feedback for call" in `pushBlock`. Two extra warm-up pairs (change 3 below) remove every one
+  of them and are worth about 1%.
+- The first touch of the trace costs real time here: writing 32 MB into a fresh `Int32Array` takes 57–60 ms in a new
+  process (`fill` of the same 32 MB: 48.6 ms), i.e. roughly 6 µs a page — this machine faults expensively. The old
+  64 MB trace also triggers a Mark-Compact at load ("external memory pressure", 9.3 ms); 12 M slots (48 MB) does
+  not, and 14 M (53 MB) does. Change 4 keeps the 12 M slots.
+- What is left is the search walking the whole diamond: on the practice set round 3 computes 28.2 M diagonals and
+  touches all 28.8 MB of the trace.
+
+## The one change: a band around the diagonal both ends can meet on
+
+A path on diagonal k at round d is at least `|kStar - k|` edits short of the end — kStar = N1 - M1 is the only
+diagonal both ends lie on, and a round moves k by exactly one — so a path of `bound` edits or fewer can only stand
+on diagonals with `|kStar - k| <= bound - d`. Everything outside that band is off every path that could win.
+
+What makes the prune safe is that it is closed: the parents of a diagonal inside the band are inside the band too,
+because `|kStar - (k ± 1)| <= |kStar - k| + 1 <= bound - (d - 1)`. So by induction from round 0 every value inside
+the band is exactly the value makefun-diff's unpruned search computes there, the hit test on kStar reads the same
+value at the same round, and the path rebuilt from the snapshots is the same path. Nothing about the script
+changes: the deletion still beats the insertion on a tie, every snake is still followed to its end, and the
+diamond's two edge diagonals are still computed whenever the band reaches them (they are the only diagonals with a
+missing parent).
+
+`bound` has to be at least the edit distance, which is what the search is for. It starts at 4096 (or at |kStar| when
+the two middles differ by more than that) and runs rounds 1..bound. When no round up to `bound` reaches both ends,
+`bound` grows by an eighth and the rounds already written are widened by filling in only the diagonals the wider
+band adds at their two ends — left end first, so each round reads parents the round before it has already widened.
+The total work is still the slots of the final band, not one band per attempt. On the practice set (bound 4096
+against D = 3477..3979) it never widens; a case with D > 4096 widens once.
+
+Measured on the practice set: 16.4 M diagonals instead of 28.2 M — **58.3%** of the diamond, with no widening at all.
+
+## Changes (round 4)
+
+1. **`round` is `roundB(..., jlo, jhi)`.** It computes diagonals `jlo..jhi` of its round instead of `0..d`: the
+   interior loop stops at `jEnd` (`jhi`, or `d - 1` when the band still spans the diamond's right edge, which keeps
+   its deletion-only branch), and the block's left sentinel is written where the diamond's left edge is. *Gate:* the
+   same values on every diagonal the band holds, and the diamond's edges are unchanged. *Time:* 42% of the diagonals
+   are not computed and their pages are never touched.
+2. **`searchRuns` computes the band and widens it.** Per round it derives `lo`/`hi` from `bound`, and when a whole
+   attempt finds no hit it grows `bound` and fills the newly added edge regions of every round already written.
+   *Gate:* widening only adds diagonals that were off every path of `bound` edits, and every one of them is computed
+   by the same `roundB`. *Time:* the search walks its band and not the diamond.
+3. **Two more warm-up pairs** (`WARM_END_1`, `WARM_END_2`, the smallest inputs whose last round runs the `j = d`
+   branch's snake) so `roundB`'s edge branch is compiled and typed before the first real case. *Gate:* warm-up
+   answers are discarded. *Time:* about 1%, and every deoptimisation in the profile is gone.
+4. **The trace starts at 12,000,000 slots** instead of `1 << 24` (48 MB, under the point where the first Mark-Compact
+   fires at load). *Gate:* the block layout is unchanged, and the buffer still grows (doubling) if a case needs more.
+
+## Measured (round 4)
+
+| what | result |
+| --- | --- |
+| practice set, the kit's scorer | 4/4, `answers.json` sha256 `2009ac33…f8120bb6` |
+| practice set, end to end, 11 interleaved runs, `taskset -c 0`, user+sys | **0.557 s** (0.551–0.563) against round 3's **0.627 s** (0.612–0.642) = **-11.2%**; against round 3 plus changes 3 and 4 only (**0.610 s**) = **-8.7%** |
+| 8 generated cases with D = 4098..4463 (one widening each), 7 interleaved runs | **1.017 s** (1.007–1.042) against round 3's **1.143 s** (1.117–1.146) = **-11.0%** |
+| search phase, 4 practice cases, cold / warm | 204.3 → **156.0 ms** / 110.3 → **76.7 ms** |
+| diagonals computed, practice set | 16.4 M against the diamond's 28.2 M = **58.3%** |
+| oracle, 40 fresh seeds × 4 generated cases | 160/160 byte-identical |
+| oracle, 40 hand-built cases of D = 1590..4992 (block moves, big offsets, CRLF, bare last lines, 40-line duplicates) | 40/40 byte-identical |
+| oracle, 3,600 random tiny and duplicate-heavy pairs | 3,600/3,600 byte-identical |
+| oracle, 20 edge cases (empty texts, single lines, no trailing newline, CRLF, reordered blocks) | 20/20 byte-identical |
+| two runs of `main.ts` | identical byte for byte |
+| repository size | 63,634 bytes, against the 1 MiB cap |
+
+## Tried, and not kept (round 4)
+
+- **A `Uint16Array` trace.** The dead sentinel has to become `N1 + 1`, and six places then need an explicit
+  `ap <= N1` guard (`byDeletion`/`byInsertion` in the four-unrolled interior, the tail loop, and the rebuild) or a
+  dead old-parent is read as alive and the answer is wrong (3/4 on the practice set until the guards went in).
+  With the guards it is correct but slower: median 0.630–0.637 s against 0.612 s, and the search phase 220.5 ms cold
+  against 198.3 ms. Measured on its own, a `Uint16Array` load is 35% slower than an `Int32Array` load and a store 50%
+  slower here (3 × 8 M loads: 66.7 ms against 49.6 ms), which more than eats the halved page faults.
+- **Pre-touching the trace at load** (`trace.fill(0)`): slower. It touches the whole 48 MB to save the 32 MB the
+  search would fault anyway.
+- **A cheap upper bound on D instead of widening.** Three attempts, all useless: unique-line anchors + LIS gives
+  U/D = 3.8–5.5 (these lines repeat far too much), a greedy next-occurrence common subsequence gives 11–18, and
+  running the real search on the first 1/8 of both texts and multiplying by 8 is off by -24%..+31% over 20 cases —
+  wide enough that the band it buys is worth less than the probe costs, and an underestimate would have to restart.
+- **Widening by an inline loop instead of calling `roundB`.** 108 ms of widening against 62 ms: the widen path is
+  cold code either way, and the per-round call is not what it costs.
+- **A fixed `bound` (4200) with no widening.** Fastest of all on the practice set (0.577 s) but it is a constant
+  fitted to this generator: below D it has nowhere to go, above it the band is loose. The widening version is 0.557 s
+  and has no such constant — 4096 is only a starting point.
+- **Round 3's list, re-checked where this round touched it.** Rolling `prev`/`cur` arrays: still not worth it (the
+  band already removes the memory that made it attractive, and its rebuild cannot be made exact cheaply). Hand-written
+  open-addressing map for `intern`: still slower than `Map` (82.2 ms against 59.4 ms for 4 cases; a sampled hash 90.5).
+  Bigger warm-ups (1000/3000 iterations): still slower than the 40 + 40 the entry ships.

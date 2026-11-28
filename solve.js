@@ -75,7 +75,7 @@ const END_B = 0x7fffffff;
 // every search overwrites the slots it reads and every output string is built anew. The snapshot starts wide
 // enough for an edit script of nearly 6,000 edits, so the usual case never grows it (its untouched pages are
 // never touched, so the width costs nothing) and the search never pays for a copy mid-way.
-let trace = new Int32Array(1 << 24);
+let trace = new Int32Array(12000000);
 let traceAt = new Int32Array(1 << 16);
 let revKind = new Int32Array(1 << 14);
 let revCount = new Int32Array(1 << 14);
@@ -140,33 +140,39 @@ function growTrace(need) {
  * can meet on when this round reaches both ends, or -1. `A` and `B` are the two middles, one line past each
  * end holding its sentinel.
  */
-function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
+function roundB(T, prevAt, base, d, A, B, N, M, N1, M1, kStar, jlo, jhi) {
   T[base] = HUGE;
   let hit = -1;
   let nx;
   let ny;
-  // j = 0 (diagonal -d): no k - 1 path exists, so only an insertion can reach it.
-  let ap = T[prevAt + 1];
-  // Only an insertion into a parent inside both middles can reach this diagonal; a dead parent, or one whose
-  // insertion would land past the end of the new text, leaves the diagonal dead like makefun-diff's undefined.
-  if (ap + d < M && ap < N1 + 1) {
-    nx = ap;
-    ny = nx + d;
-    while (A[nx + 1] === B[ny + 1]) {
-      nx++;
-      ny++;
+  let j = jlo;
+  let k = 2 * j - d;
+  // The leftmost diagonal of the band: when the band still spans the diamond's left edge, no k - 1 path
+  // exists, so only an insertion can reach it. Otherwise both its parents are inside the previous band.
+  if (j === 0) {
+    // Only an insertion into a parent inside both middles can reach this diagonal; a dead parent, or one
+    // whose insertion would land past the end of the new text, leaves the diagonal dead like makefun-diff.
+    const ap = T[prevAt + 1];
+    if (ap + d < M && ap < N1 + 1) {
+      nx = ap;
+      ny = nx + d;
+      while (A[nx + 1] === B[ny + 1]) {
+        nx++;
+        ny++;
+      }
+      T[base + 1] = nx;
+      if (nx === N1 && ny === M1) hit = 0;
+    } else {
+      T[base + 1] = HUGE;
     }
-    T[base + 1] = nx;
-    if (nx === N1 && ny === M1) hit = 0;
-  } else {
-    T[base + 1] = HUGE;
+    j = 1;
+    k = 2 - d;
   }
   // The interior: both parents exist. Four diagonals a turn: each one's k - 1 parent is the one before
   // it's k + 1 parent, so the four share three loads, and the loop's own bookkeeping is paid once for four.
-  if (hit < 0 && d > 1) {
-    let k = -d + 2;
-    let j = 1;
-    const quad = d - 3;
+  const jEnd = jhi === d ? d - 1 : jhi;
+  if (hit < 0 && j <= jEnd) {
+    const quad = jEnd - 3;
     for (; j < quad; j += 4, k += 8) {
       const rp1 = T[prevAt + j];
       const ap1 = T[prevAt + j + 1];
@@ -190,7 +196,6 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
       const bd2 = xd2 <= N1 ? xd2 : -2;
       const bi2 = ap2 - k2 <= M1 ? ap2 : -2;
       let n2 = bd2 >= bi2 ? xd2 : ap2;
-      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
       if (n2 > N1) T[base + j + 2] = HUGE;
       else {
       let y2 = n2 - k2;
@@ -206,7 +211,6 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
       const bd3 = xd3 <= N1 ? xd3 : -2;
       const bi3 = ap3 - k3 <= M1 ? ap3 : -2;
       let n3 = bd3 >= bi3 ? xd3 : ap3;
-      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
       if (n3 > N1) T[base + j + 3] = HUGE;
       else {
       let y3 = n3 - k3;
@@ -222,7 +226,6 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
       const bd4 = xd4 <= N1 ? xd4 : -2;
       const bi4 = ap4 - k4 <= M1 ? ap4 : -2;
       let n4 = bd4 >= bi4 ? xd4 : ap4;
-      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
       if (n4 > N1) T[base + j + 4] = HUGE;
       else {
       let y4 = n4 - k4;
@@ -233,9 +236,9 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
       T[base + j + 4] = n4;
       }
     }
-    for (; j < d; j++, k += 2) {
+    for (; j <= jEnd; j++, k += 2) {
       const rp = T[prevAt + j];
-      ap = T[prevAt + j + 1];
+      const ap = T[prevAt + j + 1];
       const xd = rp + 1;
       const byDeletion = xd <= N1 ? xd : -2;
       const byInsertion = ap - k <= M1 ? ap : -2;
@@ -250,14 +253,9 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
         T[base + j + 1] = nx;
       }
     }
-    // The star diagonal of this round, when it is an interior one: the only one tested.
-    if (((kStar + d) & 1) === 0) {
-      const jStar = (kStar + d) >> 1;
-      if (jStar >= 1 && jStar < d && T[base + jStar + 1] === N1) hit = jStar;
-    }
   }
-  // j = d (diagonal d): no k + 1 path exists, so only a deletion can reach it.
-  if (hit < 0) {
+  // The band's right end on the diamond's edge (diagonal d): no k + 1 path exists, only a deletion.
+  if (jhi === d && hit < 0) {
     const rp = T[prevAt + d];
     nx = rp + 1;
     if (nx <= N1) {
@@ -271,6 +269,11 @@ function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
     } else {
       T[base + d + 1] = rp + 2;
     }
+  }
+  // The star diagonal of this round, when it is an interior one: the only one tested.
+  if (((kStar + d) & 1) === 0) {
+    const jStar = (kStar + d) >> 1;
+    if (jStar >= 1 && jStar < d && T[base + jStar + 1] === N1) hit = jStar;
   }
   return hit;
 }
@@ -327,27 +330,63 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
   let prevAt = 0;
   let traced = 3;
 
-  // The one diagonal the two ends meet on: a path can only reach both ends from it.
+  // The one diagonal the two ends meet on: a path can only reach both ends from it. A path on diagonal k at
+  // round d is at least |kStar - k| edits short of the end, so only diagonals with |kStar - k| <= bound - d
+  // can lie on a path of `bound` edits or fewer: the search computes that band and nothing else. `bound`
+  // starts small and grows by half whenever a round at its end finds no hit; the rounds already written are
+  // then widened by filling in only the diagonals the wider band adds, so the whole search still costs the
+  // slots of its final band, not one band per attempt.
   const kStar = N1 - M1;
+  let bound = kStar < 0 ? -kStar : kStar;
+  bound = bound < 4096 ? 4096 : bound;
+  bound += 2;
+  if (bound > maxEdit) bound = maxEdit;
   let foundD = 0;
   let foundJ = 0;
-  for (let d = 1; d <= maxEdit; d++) {
-    const base = traced;
-    const need = base + d + 3;
-    if (need > T.length) {
-      growTrace(need);
-      T = trace;
+  let dd = 1;
+  for (;;) {
+    const stop = bound < maxEdit ? bound : maxEdit;
+    for (; dd <= stop; dd++) {
+      const lo = -dd > kStar - (bound - dd) ? -dd : kStar - (bound - dd);
+      const hi = dd < kStar + (bound - dd) ? dd : kStar + (bound - dd);
+      const base = traced;
+      const need = base + dd + 3;
+      if (need > T.length) {
+        growTrace(need);
+        T = trace;
+      }
+      const hit = roundB(T, prevAt, base, dd, A, B, N, M, N1, M1, kStar,
+        (lo + dd) >> 1, (hi + dd) >> 1);
+      if (hit >= 0) {
+        foundD = dd;
+        foundJ = hit;
+        break;
+      }
+      T[base + dd + 2] = HUGE;
+      traceAt[dd] = base;
+      prevAt = base;
+      traced = base + dd + 3;
     }
-    const hit = round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar);
-    if (hit >= 0) {
-      foundD = d;
-      foundJ = hit;
-      break;
+    if (foundD !== 0) break;
+    if (bound >= maxEdit) throw new Error('makefun-diff: the search ended without reaching both ends');
+    // Widen: every round written so far gains the diagonals the new band adds at its two ends, left end
+    // first, so each round reads parents that the round before it has already widened.
+    const was = bound;
+    bound = bound + (bound >> 3) + 64;
+    if (bound > maxEdit) bound = maxEdit;
+    for (let e = 1; e < dd; e++) {
+      const lo0 = -e > kStar - (was - e) ? -e : kStar - (was - e);
+      const hi0 = e < kStar + (was - e) ? e : kStar + (was - e);
+      const lo1 = -e > kStar - (bound - e) ? -e : kStar - (bound - e);
+      const hi1 = e < kStar + (bound - e) ? e : kStar + (bound - e);
+      const a0 = (lo0 + e) >> 1;
+      const b0 = (hi0 + e) >> 1;
+      const a1 = (lo1 + e) >> 1;
+      const b1 = (hi1 + e) >> 1;
+      const base = traceAt[e];
+      if (a1 < a0) roundB(T, traceAt[e - 1], base, e, A, B, N, M, N1, M1, kStar, a1, a0 - 1);
+      if (b1 > b0) roundB(T, traceAt[e - 1], base, e, A, B, N, M, N1, M1, kStar, b0 + 1, b1);
     }
-    T[base + d + 2] = HUGE;
-    traceAt[d] = base;
-    prevAt = base;
-    traced = base + d + 3;
   }
   if (foundD === 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
@@ -589,6 +628,11 @@ export function diffPatch(input) {
 const WARM_OLD = 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\n';
 const WARM_NEW = 'a\nb\nX\nd\ne\nf\ng\nh\ni\nj\nY\nl\nm\nn\no\np\nq';
 for (let i = 0; i < 40; i++) diffPatch({ old: i % 2 === 0 ? WARM_OLD : WARM_NEW, new: i % 2 === 0 ? WARM_NEW : WARM_OLD });
+// Two tiny pairs whose last-round snake runs the j = d branch's loop body, which the pair above never
+// reaches: without them round's first real case deopts there for missing feedback.
+const WARM_END_1 = { old: '\r\nb\na\r\n', new: 'b\nc\n\r' };
+const WARM_END_2 = { old: 'a\na\nb\n\r\n', new: 'b\n\r\na' };
+for (let i = 0; i < 40; i++) diffPatch(i % 2 === 0 ? WARM_END_1 : WARM_END_2);
 
 /** makefun-diff 1.0.0's answer for one case's input. */
 export function run(input) {
