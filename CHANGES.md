@@ -409,3 +409,87 @@ Measured on the practice set: 16.4 M diagonals instead of 28.2 M — **58.3%** o
   band already removes the memory that made it attractive, and its rebuild cannot be made exact cheaply). Hand-written
   open-addressing map for `intern`: still slower than `Map` (82.2 ms against 59.4 ms for 4 cases; a sampled hash 90.5).
   Bigger warm-ups (1000/3000 iterations): still slower than the 40 + 40 the entry ships.
+
+## Where round 4's time was going (4 practice cases, one process, instrumented)
+
+| phase | cold | warm (x3) |
+| --- | --- | --- |
+| `intern` | 86.0 ms | 65.8–74.9 ms |
+| `search` (`searchRuns` + `roundB`) | 151.6 ms | 72.3–72.8 ms |
+| `collectChanges` + `buildHunks` | 5.7 ms | 0.7 ms |
+| `writePatch` | 36.2 ms | 11.7–12.0 ms |
+| `solve()` total | 275.6 ms | ~159 ms |
+
+The first case of a process is always ~50 ms slower than the other three, whichever case it is (109/91/104/107
+vs 41–63 ms): ~40 ms of that is TurboFan compiling the hot functions, ~10 ms the first faults on the trace's
+pages. `--trace-opt` puts a number on the compiles (wall time on the compiler thread, which shares the core with
+the main thread; `taskset -c 0`): `writePatch` **39.6** ms, `roundB` 17.5, `searchRuns` 13.4 + 13.1 (compiled
+twice — once on-stack while it runs, once normally), `intern` 5.8 + 4.4, `collectChanges` 7.2, `buildHunks` 2.0 +
+1.8, `pushBlock` 1.9 — **106.6 ms** in all. That is the largest single item left, larger than `intern`'s 86 ms,
+and the grade runs on one CPU, where a compiler thread is not free.
+
+## Changes (round 5)
+
+One theme: delete code TurboFan has to generate but the run does not need.
+
+1. **The last line carries its own "%".** `intern` now writes `parts[last] = body + '\n%'` for a text that does
+   not end in a newline, so `pushBlock` takes `(out, lines, from, to, mark)` with no `bare` flag and no second
+   branch, and `writePatch` no longer computes `oldBareAt` / `newBareAt`. *Gate:* `mark + "body\n%" + "\n"` is the
+   same string as `mark + "body" + "\n%\n"`; `seen` and `ids` are finished before `parts[last]` is rewritten, and
+   `parts` is only ever read by the writer. *Time:* `pushBlock` 187 → 102 bytes of bytecode, `writePatch` 706 →
+   603, and the writer's compile **39.6 → 18.0 ms** — it is compiled on the first case, while it runs.
+2. **`collectChanges` decides the hunks; `buildHunks` is gone.** When a run is pushed, the last run of the open
+   hunk is compared with it (`o - (changeO[prev] + changeDels[prev]) <= 2 * CONTEXT`) and `hunkStart` / `hunkEnd`
+   are filled there, so the separate pass and its array of run indices have nothing left to do. *Gate:* the same
+   rule in the same order — a hunk is a function of the runs alone. *Time:* one fewer compiled function
+   (`buildHunks`, 153 bytes, 3.7 ms of compile, 5.1 ms sampled) and one fewer pass; the warm `changes` phase stays
+   0.7 ms.
+3. **`rebuildRuns` is a function of its own.** The path walk and the reverse merge moved out of `searchRuns`
+   (1573 → 1038 bytes) into a 540-byte function. *Gate:* the same code, moved. *Time:* `searchRuns` is no longer
+   compiled by TurboFan **at all** on the four practice cases (26.5 ms of compile gone) and `rebuildRuns` compiles
+   once, in 8.9 ms.
+
+Compile total across the four cases: **106.6 → 67.3 ms**. Warm `solve()` is 159.5 → 157.5 ms, i.e. unmoved — this
+round buys compile time, not steady-state time, and the full-process numbers below are the ones that count.
+
+## Measured (round 5)
+
+| what | result |
+| --- | --- |
+| practice set, the kit's scorer | 4/4, `answers.json` sha256 `2009ac33…f8120bb6` |
+| practice set, end to end, 7 interleaved runs, `taskset -c 0`, user+sys | **0.507 s** (0.499–0.513) against round 4's **0.526 s** (0.519–0.538); all 7 pairs faster, paired median **−0.019 s = −3.6%** |
+| two more 7-run batches on the same pair | paired medians **−0.017 s** and **−0.028 s**; 21 pairs, 21 in round 5's favour |
+| the official `makefun-diff` 1.0.0, 5 interleaved runs in the same batch | 1.395 s (1.392–1.413), i.e. **2.75×** against 0.507 s |
+| TurboFan compile, 4 practice cases, `--trace-opt` | 106.6 → **67.3 ms**; `searchRuns` no longer compiled |
+| bytecode, `roundB` / `searchRuns` / `rebuildRuns` / `collectChanges` / `buildHunks` / `pushBlock` / `writePatch` | 1283 / 1573 / — / 333 / 153 / 187 / 706 → 1283 / 1038 / 540 / 496 / — / 102 / 603 |
+| oracle, 40 fresh seeds × 4 generated cases | 160/160 byte-identical |
+| oracle, 24 hand-built cases of D = 1590..4794 (block moves, big offsets, CRLF, bare last lines, duplicates) | 24/24 byte-identical |
+| oracle, the four widening-path cases | 4/4 byte-identical: round 3's hang input, D = 4200 block swap, D = 10076 nearly disjoint, D = 11984 with kStar = -6000 |
+| oracle, 30 stress cases (D > 2048), 3,600 fuzz pairs, 20 edge cases, 24 earlier edge cases | all byte-identical |
+| two runs of `main.ts` | identical byte for byte |
+| repository size | ≈74.9 KB, against the 1 MiB cap |
+
+## Tried, and not kept (round 5)
+
+- **A persistent `intern` map across cases** (cap 1<<20): 0.536 s against 0.520 s. The table is bigger than the
+  lines a case adds, so the probes get slower.
+- **`seen.clear()` per case, one map reused:** 0.527 s. Same table size, same result.
+- **Load-time warm-ups to pre-compile the hot functions.** 80 tiny diffs do not trigger TurboFan at all
+  (`--trace-opt` shows nothing). Every "mini practice case" shape tried — 2400/200 ×4, 2400/200 ×2, 1200/100 ×4,
+  3600/300 ×3, disjoint 200×20 / 300×10 / 500×6 / 500×12 / 1000×3, 40 + 40 + 16 pairs of 500-line disjoint
+  texts — made the whole process slower (0.541 against 0.521; 0.309 against 0.295), and the ones big enough to
+  optimise anything also made `roundB` deoptimise inside case 0 (`deopt-eager, Insufficient type feedback for
+  unary operation`, bytecode offset 98) and recompile, which is worse than compiling it once with the real types.
+- **Blocking `pushBlock`'s inlining** (`--max-inlined-bytecode-size=150` → 0.518 s, `=100` → 0.525 s, `=0` or
+  `--no-turbo-inlining` → 0.529 s). It does cut `writePatch`'s compile from 24.9 to 9.2 ms, but the un-inlined
+  calls cost more than that in the run. (Not a change we could ship anyway: the driver sets the flags.)
+- **Two-way unrolling of `roundB`** (`quad = jEnd - 1`, `j += 2, k += 4`): 0.539 against 0.522. The four-way
+  unroll stays.
+- **A bigger young generation** (`--max-semi-space-size=32` / `=64`): 0.531 / 0.532. Again a flag we cannot set.
+- **A trace of 1<<22 slots, or writing no trace at all** (diagnostic variants): 186 / 193 ms warm against 125 ms.
+  The 4-byte store is not what the search costs; changing the writes only breaks what V8 does with them.
+- **One `pushBlock` call site fed by a segment array** (four calls → one): `writePatch`'s compile went *up*, to
+  19.6–21.3 ms, and the total was flat (0.508 s).
+- **Template literals → `+` concatenation in `writePatch`:** 0.520 s.
+- **Lifting the widen path out of `searchRuns`:** 0.504 against 0.504 s — inside the noise, and it is code moved
+  for nothing. Round 4's list was not re-run: `intern`'s map and the search's writes are the same code they were.

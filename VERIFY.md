@@ -1,62 +1,77 @@
-# How this entry was checked, and what the numbers are
+# Verification — round 5
 
-Machine: the Linux VM this round was built on, Node v22.23.4, `nproc` 2, every timing run pinned with
-`taskset -c 0` and measured as the process's user+sys CPU (`bash`'s `time`), one process per run, no other node
-process running. Round 3's own numbers (0.605 s) are from the machine that built round 3 and are not comparable with
-the ones below; every comparison here was re-measured on this machine in the same session.
+Only `solve.js` and `CHANGES.md` changed. `main.ts`, `LICENSE` and `.makefun/owner.json` are byte for byte the
+files of commit 743d672a:
 
-## The answer gate
+```
+sha256  main.ts              410b161b4cdd6c8e269122d2d19612ecb5bfd34e6cc0a849e0dd52bff6e2324b
+        LICENSE              Copyright (c) 2026 ljy13392272268-wq
+        .makefun/owner.json  {"wallet": "J5toD281hUZ2shg3eQc1Ac77JuXfZHtuPwVWkngPMy1g"}
+```
 
-- Practice set (4 cases, `kit/practice`): the kit's own scorer says `{"passed":1,"cases_passed":4,"cases_total":4}`,
-  and `answers.json` hashes to `2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6` — the same hash as
-  rounds 1–3. The run above was made from a fresh extraction of the delivered archive, not from the working tree.
-- Oracle, 40 fresh generator seeds × 4 cases (160 cases, `program/generator/draw.ts`): **160/160 byte-identical** to
-  the house `makefun-diff` 1.0.0 in `baselines/`.
-- Oracle, 40 hand-built cases with D = 1590..4992 — block moves, block deletes, large offsets (|kStar| in the thousands),
-  CRLF texts, bare last lines, and texts over a 40-line alphabet so ties and duplicates are everywhere: **40/40
-  byte-identical**. 7 of them have D > 4096 and therefore take the widening path.
-- Oracle, 3,600 random tiny pairs (0–19 lines over 2–12 symbols, and up to 300 lines over 1–5 distinct lines, mixed
-  `\n`/`\r\n`, bare last lines, identical texts): **3,600/3,600 byte-identical**.
-- Oracle, 20 edge cases (both texts empty, one empty, single line, no trailing newline on either side, CRLF against
-  LF, reordered blocks, 3,000 lines with a repeated line): **20/20 byte-identical**.
-- Two runs of `main.ts` on the practice set: **identical byte for byte** (`answers.json` sha256 the same twice).
+Everything below was run on the same machine: Node 22.23.4 (V8 12.4.254.21-node.57), Linux x86-64, one core
+(`taskset -c 0` for every timed run), 2 GB.
 
-## Timing, practice set, 11 interleaved runs
+## 1. The practice set
 
-| entry | median | spread |
+```
+$ MAKEFUN_INPUT_DIR=kit/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
+$ node tools/check.mjs out/answers.json kit/practice/reference/expected.json
+{"sha256":"2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6","passed":4,"total":4,"fails":[]}
+```
+
+`answers.json` is byte-identical to the file round 4 produced.
+
+## 2. Two runs are one run
+
+Two separate `node main.ts` runs wrote `answers.json` files with the same sha256
+(`2009ac33…f8120bb6`), i.e. `cmp` is silent. Nothing in `solve.js` reads a clock, a random source, the network or
+the environment, and nothing is imported.
+
+## 3. Against the house `makefun-diff` 1.0.0, byte for byte
+
+| what | cases | result |
 | --- | --- | --- |
-| round 3 | 0.627 s | 0.612–0.642 |
-| round 3 + the two small changes of this round (warm-up pair, 12 M trace) | 0.610 s | 0.605–0.626 |
-| **this round** | **0.557 s** | 0.551–0.563 |
+| the generator (`streamFor(seed, 'case', k)` + `generate()`), 40 seeds not used before | 160 | 160/160 identical |
+| hand-built large cases: block moves, big offsets, CRLF, bare last lines, 40-line duplicate pools, D = 1590..4794 | 24 | 24/24 identical |
+| stress, D > 2048 | 30 | 30/30 identical |
+| tiny and duplicate-heavy random pairs | 3,600 | 3,600/3,600 identical |
+| edge cases (empty texts, one line, no trailing newline, `ab` vs `ab\n`, CRLF vs LF, reordered blocks) | 20 | 20/20 identical |
+| the earlier edge set | 24 | 24/24 identical |
 
-**-11.2% against round 3** (and -8.7% against round 3 with this round's two small changes). The spread of this
-round's entry is 12 ms, so the difference is well outside the noise.
+The four widening-path cases the handoff names, each run through both implementations in one process:
 
-On a set of 8 generated cases with D = 4098..4463 — too big for the starting bound, so every one of them widens
-once — 7 interleaved runs: **1.017 s** (1.007–1.042) against round 3's **1.143 s** (1.117–1.146), **-11.0%**.
-
-## Where the time went
-
-| phase, 4 practice cases | round 3 | this round |
+| case | D | result |
 | --- | --- | --- |
-| intern | 75.2 ms | 89.6 ms (same code; the difference is when GC lands) |
-| search (cold / warm) | 204.3 / 110.3 ms | **156.0 / 76.7 ms** |
-| collectChanges + buildHunks | 18.0 ms | 8.0 ms |
-| writePatch | 35.3 ms | 40.6 ms |
-| solve() total (cold) | 333.1 ms | 294.6 ms |
+| round 3's hang input, `old = "\ncddcbabb\r\n"`, `new = "acbdcb\n\rdd"` | 4 | identical |
+| 2,100-line block swapped inside 12,000 lines | 4,200 | identical |
+| two texts of 5,000 / 5,100 lines sharing 60 | 10,076 | identical |
+| 9,000 lines against 3,000, kStar = −6,000 | 11,984 | identical |
 
-The search computes 16.4 M diagonals on the practice set instead of the diamond's 28.2 M (58.3%), and touches 58.3%
-of the trace's pages, which is where the rest of the whole-process gain comes from.
+The band starts at 4,096 edits and widens by `bound + (bound >> 3) + 64`; the last three cases each take several
+widening rounds, and every widened diagonal is computed twice — once by the widening fill and once by the plain
+round — and the two agree, or these answers would not match.
 
-## The rules that did not move
+## 4. Time
 
-- `main.ts` is byte-identical to round 3 (`sha256 410b161b…f6e2324b`), including its `setFlagsFromString` line; no
-  V8 flag is set from `solve.js` and none can be passed on the command line.
-- `solve.js` has no import, no clock, no random, no network, no environment read (`grep` for `Date`, `Math.random`,
-  `require(`, `fetch(`, `process.env`, `import` returns nothing).
-- `LICENSE`'s copyright line is `Copyright (c) 2026 ljy13392272268-wq`; `.makefun/owner.json` is untouched
-  (`J5toD281hUZ2shg3eQc1Ac77JuXfZHtuPwVWkngPMy1g`).
-- The script's semantics are unchanged: deletion beats insertion on a tie, every snake is followed to its end, no
-  edge diagonal is skipped when the band reaches it, hunks merge at six kept lines, three lines of context, `%` after
-  a line that ends its text without a newline, and identical texts still get the header alone.
-- Repository size 63,634 bytes, well under the 1 MiB cap.
+Full process, `user + sys`, 7 interleaved runs per batch (`taskset -c 0`, one run per implementation per round),
+three batches on the same two files:
+
+```
+batch   round 4 median   round 5 median   paired differences (round 4 − round 5, ms)
+1       0.513 s          0.492 s          17  17  22  21  17  18  17
+2       0.526 s          0.507 s          20  16  18  19  17  20  25
+3       0.521 s          0.496 s          25  25  28  25  31  41  109
+```
+
+All 21 pairs favour round 5; the paired medians are 17, 19 and 28 ms, i.e. −3.3% to −5.4% of a run. Batch 3 ran
+on exactly the `solve.js` in this zip and includes one round-4 run at 0.615 s, a machine hiccup; the paired
+median is robust to it, the mean is not.
+
+The official `makefun-diff` 1.0.0, timed in the same batch, is 1.395 s — 2.75× round 5. Round 4's note quotes
+3.75× from a batch where the baseline measured 1.945 s; the multiple against the baseline moves with the machine,
+so only same-batch numbers mean anything, and round 5's gain over round 4 is measured as a paired difference.
+
+## 5. Size
+
+The tree in this zip is ≈74.9 KB of files (≈75 KB with directory entries and block padding), against the 1 MiB cap.

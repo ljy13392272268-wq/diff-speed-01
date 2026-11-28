@@ -121,6 +121,9 @@ function intern(text, seen) {
       seen.set(body, id);
     }
     ids[last] = id << 1;
+    // The line that ends its text without a newline is written with one and followed by the "%" line; carrying
+    // both in the stored line lets the writer emit it like any other line.
+    parts[last] = body + '\n%';
   }
   return { parts, ids, n };
 }
@@ -279,6 +282,75 @@ function roundB(T, prevAt, base, d, A, B, N, M, N1, M1, kStar, jlo, jhi) {
 }
 
 /**
+ * Walks the winning path back through the per-round snapshots, collecting its pieces in reverse: each step
+ * repeats the search's own choice on the parent round's diagonals, so the path is the one the search took.
+ * Then reverses into the forward script, coalescing runs of one kind. Cold-ish code, kept out of `searchRuns`
+ * so the function the compiler optimises twice is smaller.
+ */
+function rebuildRuns(T, traceAt, foundD, foundJ, N1, M1) {
+  const capacity = 2 * foundD + 4;
+  if (revKind.length < capacity) {
+    revKind = new Int32Array(capacity);
+    revCount = new Int32Array(capacity);
+  }
+  let steps = 0;
+  let x = N1;
+  let d = foundD;
+  let j = foundJ;
+  while (d > 0) {
+    const base = traceAt[d - 1];
+    const rp = T[base + j];
+    const ap2 = T[base + j + 1];
+    const k = 2 * j - d;
+    const xd = rp + 1;
+    const byDeletion = xd <= N1 ? xd : -2;
+    const byInsertion = ap2 - k <= M1 ? ap2 : -2;
+    let start;
+    let parent;
+    let kind;
+    if (byDeletion >= byInsertion) {
+      parent = rp;
+      start = xd;
+      kind = DELETE;
+      j--;
+    } else {
+      parent = ap2;
+      start = ap2;
+      kind = INSERT;
+    }
+    const snake = x - start;
+    if (snake > 0) {
+      revKind[steps] = KEEP;
+      revCount[steps++] = snake;
+    }
+    revKind[steps] = kind;
+    revCount[steps++] = 1;
+    x = parent;
+    d--;
+  }
+  if (x >= 0) {
+    revKind[steps] = KEEP;
+    revCount[steps++] = x + 1;
+  }
+  if (runKind.length < steps + 4) {
+    runKind = new Int32Array(steps + 4);
+    runCount = new Int32Array(steps + 4);
+  }
+  let runs = 0;
+  for (let i = steps - 1; i >= 0; i--) {
+    const kind = revKind[i];
+    const count = revCount[i];
+    if (runs > 0 && runKind[runs] === kind) runCount[runs] += count;
+    else {
+      runs++;
+      runKind[runs] = kind;
+      runCount[runs] = count;
+    }
+  }
+  return runs;
+}
+
+/**
  * The runs of the edit script of a[aStart..aEnd) into b[bStart..bEnd), written to runKind/runCount from 1,
  * as (kind, count) in order. Returns how many runs were written. a[aEnd] and b[bEnd] must hold END_A and
  * END_B: the search reads one line past its middle and must stop there.
@@ -390,87 +462,19 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
   }
   if (foundD === 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Walk the winning path back through the per-round snapshots, collecting its pieces in reverse. Each step
-  // repeats the search's own choice on the parent round's diagonals, so the path is the one the search took.
-  const capacity = 2 * foundD + 4;
-  if (revKind.length < capacity) {
-    revKind = new Int32Array(capacity);
-    revCount = new Int32Array(capacity);
-  }
-  let steps = 0;
-  x = N1;
-  let d = foundD;
-  let j = foundJ;
-  while (d > 0) {
-    const base = traceAt[d - 1];
-    const rp = T[base + j];
-    const ap2 = T[base + j + 1];
-    const k = 2 * j - d;
-    const xd = rp + 1;
-    const byDeletion = xd <= N1 ? xd : -2;
-    const byInsertion = ap2 - k <= M1 ? ap2 : -2;
-    let start;
-    let parent;
-    let kind;
-    if (byDeletion >= byInsertion) {
-      parent = rp;
-      start = xd;
-      kind = DELETE;
-      j--;
-    } else {
-      parent = ap2;
-      start = ap2;
-      kind = INSERT;
-    }
-    const snake = x - start;
-    if (snake > 0) {
-      revKind[steps] = KEEP;
-      revCount[steps++] = snake;
-    }
-    revKind[steps] = kind;
-    revCount[steps++] = 1;
-    x = parent;
-    d--;
-  }
-  if (x >= 0) {
-    revKind[steps] = KEEP;
-    revCount[steps++] = x + 1;
-  }
-
-  // Reverse into the forward script, coalescing runs of one kind.
-  if (runKind.length < steps + 4) {
-    runKind = new Int32Array(steps + 4);
-    runCount = new Int32Array(steps + 4);
-  }
-  let runs = 0;
-  for (let i = steps - 1; i >= 0; i--) {
-    const kind = revKind[i];
-    const count = revCount[i];
-    if (runs > 0 && runKind[runs] === kind) runCount[runs] += count;
-    else {
-      runs++;
-      runKind[runs] = kind;
-      runCount[runs] = count;
-    }
-  }
-  return runs;
+  return rebuildRuns(T, traceAt, foundD, foundJ, N1, M1);
 }
 
 /**
  * Appends `mark` and each of lines[from..to) to out, one "\n" after each. Every line of a text carries its
- * "\n" except, when the text ends without one, its last line `bare` — written with a "\n" and followed by the
- * "%" line. Runs of two lines and up are joined in one string instead of one concat per line.
+ * "\n"; the intern step has already given a last line that ends its text without one its "\n" and its "%",
+ * so no block here has to know which line is last. Runs of two lines and up are joined in one string.
  */
-function pushBlock(out, lines, from, to, mark, bare) {
+function pushBlock(out, lines, from, to, mark) {
   if (from >= to) return;
-  if (bare >= 0 && to > bare) {
-    if (from < bare) pushBlock(out, lines, from, bare, mark, -1);
-    out.push(`${mark}${lines[bare]}\n%\n`);
-    return;
-  }
   const len = to - from;
   if (len === 1) out.push(mark + lines[from] + '\n');
-  else if (len > 1) out.push(mark + lines.slice(from, to).join('\n' + mark) + '\n');
+  else out.push(mark + lines.slice(from, to).join('\n' + mark) + '\n');
 }
 
 /**
@@ -482,10 +486,13 @@ function collectChanges(first, last) {
   const changeP = [];
   const changeDels = [];
   const changeIns = [];
+  const hunkStart = [];
+  const hunkEnd = [];
   let o = 0;
   let p = 0;
   let deleted = 0;
   let inserted = 0;
+  let hunk = -1;
   for (let i = first; i < last; i++) {
     const kind = runKind[i];
     const count = runCount[i];
@@ -504,6 +511,22 @@ function collectChanges(first, last) {
       changeP.push(p);
       changeDels.push(0);
       changeIns.push(0);
+      // The hunk this run belongs to: a run at most 2 * CONTEXT kept lines after the last run of the open
+      // hunk joins it, anything further starts a new one.
+      if (hunk >= 0) {
+        const prevChange = hunkEnd[hunk] - 1;
+        if (o - (changeO[prevChange] + changeDels[prevChange]) <= 2 * CONTEXT) {
+          hunkEnd[hunk] = c + 1;
+        } else {
+          hunk++;
+          hunkStart.push(c);
+          hunkEnd.push(c + 1);
+        }
+      } else {
+        hunk = 0;
+        hunkStart.push(c);
+        hunkEnd.push(c + 1);
+      }
     }
     if (kind === DELETE) {
       changeDels[c] += count;
@@ -515,43 +538,19 @@ function collectChanges(first, last) {
       inserted += count;
     }
   }
-  return { changeO, changeP, changeDels, changeIns, deleted, inserted };
-}
-
-/** The hunks: change runs at most 2 * CONTEXT kept lines apart share one. */
-function buildHunks(changes) {
-  const changeO = changes.changeO;
-  const changeDels = changes.changeDels;
-  const hunkStart = [];
-  const hunkEnd = [];
-  let hunk = -1;
-  for (let c = 0; c < changeO.length; c++) {
-    if (hunk >= 0) {
-      const prevChange = hunkEnd[hunk] - 1;
-      if (changeO[c] - (changeO[prevChange] + changeDels[prevChange]) <= 2 * CONTEXT) {
-        hunkEnd[hunk] = c + 1;
-        continue;
-      }
-    }
-    hunk++;
-    hunkStart.push(c);
-    hunkEnd.push(c + 1);
-  }
-  return { hunkStart, hunkEnd };
+  return { changeO, changeP, changeDels, changeIns, hunkStart, hunkEnd, deleted, inserted };
 }
 
 /** The patch: the header, then each hunk's "@" line and the lines it covers. */
-function writePatch(a, b, oldText, newText, n, m, changes, hunks) {
+function writePatch(a, b, oldText, newText, n, m, changes) {
   const changeO = changes.changeO;
   const changeP = changes.changeP;
   const changeDels = changes.changeDels;
   const changeIns = changes.changeIns;
-  const hunkStart = hunks.hunkStart;
-  const hunkEnd = hunks.hunkEnd;
+  const hunkStart = changes.hunkStart;
+  const hunkEnd = changes.hunkEnd;
 
   const out = [`${FORMAT} old=${n} new=${m} hunks=${hunkStart.length} deleted=${changes.deleted} inserted=${changes.inserted}\n`];
-  const oldBareAt = n > 0 && oldText.charCodeAt(oldText.length - 1) !== 10 ? n - 1 : -1;
-  const newBareAt = m > 0 && newText.charCodeAt(newText.length - 1) !== 10 ? m - 1 : -1;
   for (let h = 0; h < hunkStart.length; h++) {
     const firstChange = hunkStart[h];
     const lastChange = hunkEnd[h] - 1;
@@ -564,12 +563,12 @@ function writePatch(a, b, oldText, newText, n, m, changes, hunks) {
     let at = oldStart;
     for (let c = firstChange; c <= lastChange; c++) {
       const delEnd = changeO[c] + changeDels[c];
-      pushBlock(out, a, at, changeO[c], '=', oldBareAt);
-      pushBlock(out, a, changeO[c], delEnd, '-', oldBareAt);
-      pushBlock(out, b, changeP[c], changeP[c] + changeIns[c], '+', newBareAt);
+      pushBlock(out, a, at, changeO[c], '=');
+      pushBlock(out, a, changeO[c], delEnd, '-');
+      pushBlock(out, b, changeP[c], changeP[c] + changeIns[c], '+');
       at = delEnd;
     }
-    pushBlock(out, a, at, oldEnd, '=', oldBareAt);
+    pushBlock(out, a, at, oldEnd, '=');
   }
   return out.join('');
 }
@@ -618,8 +617,7 @@ export function diffPatch(input) {
   }
 
   const changes = collectChanges(first, last);
-  const hunks = buildHunks(changes);
-  return writePatch(a, b, oldText, newText, n, m, changes, hunks);
+  return writePatch(a, b, oldText, newText, n, m, changes);
 }
 
 
