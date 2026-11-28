@@ -20,7 +20,10 @@ table, the search keeps its diagonals dense in flat `Int32Array`s (round `d`'s d
 step reads two adjacent words) with a huge sentinel standing in for an absent diagonal, each round's diagonals are
 written straight into the trace the script is rebuilt from, the snake is stopped by an end sentinel a side instead of
 two bound tests, the one diagonal a path can reach both ends on is tested for the hit once a round instead of every
-diagonal in it, the interior walks four diagonals a turn, and the patch is assembled in runs and joined once.
+diagonal in it, the interior walks four diagonals a turn, each round's body is one function so the engine compiles
+the search once and small, the patch writer is three narrow functions with the scheduling left in `diffPatch`, a
+sixteen-line diff at module load gives the hot functions their first type feedback, and the patch is assembled in runs
+and joined once.
 
 ## Run it
 

@@ -179,3 +179,122 @@ Sparkplug/Maglev/TurboFan and the deopts before them, not the algorithm.
 | 16 fresh seeds × 4 cases from `program/generator/draw.ts`, against the generator's oracle | **64/64 identical** |
 | one of those instances, two runs of `main.ts` | identical, sha256 `ba84c172…349ada5` |
 | repository size | 40,370 bytes across its 7 files, against the 1 MiB cap |
+
+# Round 3 (2026-11-28): the time was in the compiler, and one dead diagonal that could hang the search
+
+Same answers again: the practice set's `answers.json` is byte-identical to rounds 1 and 2, sha256 `2009ac33…f8120bb6`.
+0.723 s → **0.614 s** on the practice set on this machine (`taskset -c 0`, `user + sys` of the whole `node main.ts`,
+medians of 7 interleaved runs), i.e. **-15.1%**, against the house baseline's 1.493 s (**2.43x**).
+
+## Where round 2's 0.72 s was going
+
+Segments timed inside `solve.js` and around `main.ts`'s own work (`node prof/main-prof.mjs`, the practice set):
+
+| segment | ms, four cases (round 2) | ms, four cases (round 3) |
+| --- | --- | --- |
+| read `cases.json` + `JSON.parse` | ~101 | ~117 |
+| `intern` | 110 | 104 |
+| `searchRuns` | 331 | 232 |
+| path rebuild + patch + `join` | 41 | 50 |
+| `JSON.stringify` | 30 | 30 |
+| write | 12 | 11 |
+| module load, type stripping | 18 | 30 |
+
+(`read`/`parse`, `stringify` and `write` are the same code in both trees; their differences are the disk and the
+machine, not the change.)
+
+`--cpu-prof` and `--trace-opt --trace-deopt` on the round-2 code say where the search's 331 ms really went: about
+300 ms of a 0.71 s cold run was TurboFan. `searchRuns` was OSR-compiled six times (15–40 ms a time) and `diffPatch`
+four times (30–55 ms), each after an "Insufficient type feedback" deoptimisation: one huge function compiled while it
+is still running, from the types only part of it has seen. Warm, the same four cases ran 34/37/29/32 ms — so the
+algorithm was never the problem. The round went at the compiler.
+
+## Changes
+
+13. **A round is a function.** The body of round `d` — the `j = 0` diagonal, the four-way interior, the star test,
+    the `j = d` diagonal — is now `round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar)`, and `searchRuns` keeps only
+    the loop over `d` and the rebuild. *Gate:* the same arithmetic on the same trace, called from the same place with
+    the same values; the answers are byte-identical. *Time:* the compiled unit is a tenth of the size, it is called
+    once a round (about 3,800 times a case), and its feedback is complete before it is hot, so it is
+    OSR-compiled once, not six times, and deoptimises far less: `searchRuns` 331 → 232 ms, of which the compile
+    itself is most of the difference.
+14. **The patch writer is three functions.** `diffPatch` no longer assembles the patch inline: `collectChanges`
+    turns the runs into change runs, `buildHunks` groups them into hunks by the six-kept-lines rule, and `writePatch`
+    writes the bytes. *Gate:* same hunks, same context, same `%` line. *Time:* `diffPatch`'s own OSR compile
+    (30–55 ms, four times) is gone; each of the three is smaller than the old body and is compiled once.
+15. **A sixteen-line diff at module load.** `WARM_OLD`/`WARM_NEW`, forty runs, both directions, before any real
+    case. *Gate:* it returns a patch nobody reads; nothing global it touches is state the cases depend on (the
+    trace, the run arrays and the id table are sized and reused, not consumed). *Time:* the hot functions meet every
+    branch and both directions once with the real types, so the first case's compile is not also the first
+    feedback: ~2–4% off the whole run, measured against the same code without it.
+16. **A dead diagonal is written dead.** The one place round 2's sentinel scheme was not enough: a diagonal whose
+    two parents are both dead (no path can reach it) started its snake at `HUGE + 1`, past the end of both middles,
+    where `A[nx + 1]` and `B[ny + 1]` are both `undefined` — equal — and the snake never stopped. It now writes
+    `HUGE` there, which is exactly makefun-diff's `undefined` for that diagonal. *Gate:* the dead value is what the
+    reference stores, and nothing reads a dead diagonal but the two candidate tests that reject it. *Time:* one
+    comparison a diagonal, ~0.9% of the run, measured A/B against the same code without it.
+
+## The bug change 16 fixes (round 2's entry has it)
+
+`run({ old: "\ncddcbabb\r\n", new: "acbdcb\n\rdd" })` loops forever in round 2's code (the entry at
+`cbd02d68`). Both texts are two lines that share nothing, so the edit distance is 4 = N + M, and the hit only lands
+on round 4 — the last round the search may run. By then the low diagonals are dead: round 4's diagonal `j = 1` has
+both parents dead, and round 2's code walked a snake from `HUGE + 1`, where `A[nx + 1]` and `B[ny + 1]` are both
+`undefined`, to the end of time. Every case whose answer lands at `d` near `N + M` — texts that share almost no
+line — hangs, and a hang inside the 10-second budget is a lost case. The practice set (d ≈ 3,800 against N + M ≈
+48,000) and every generated instance (d ≈ 3,700–4,100 against N + M ≈ 45,000–60,000) is nowhere near it, which is
+why the practice set's 4/4 and 64 generated cases never showed it: dead diagonals only appear once `d` passes the
+shorter middle's length. Round 1 kept both bound tests in its snake, so it did not have this.
+
+Fixed, the input answers `makefun-diff/1 old=2 new=2 hunks=1 deleted=2 inserted=2 …`, byte-identical to the
+reference. Round 2's `j = 0` branch also tested `ap + d !== M` where the reference's `canAdd` is `ap + d < M`; it now
+tests `<`, so a diagonal reached by an insertion past the end of the new text is dead as the reference has it, not a
+value one past the end.
+
+## Tried, and not kept (round 3)
+
+- **`--no-concurrent-recompilation` from inside `solve.js`** (`setFlagsFromString`): no effect at all — the flag is
+  read when the isolate starts, and `--trace-opt` still shows 21 concurrent recompiles. On the command line it is
+  real and the largest single lever measured (0.71 → 0.63 s, -12%), but the driver is the baseline's and the flags
+  are not ours to set. Worth knowing: the server may or may not run with it.
+- **A hand-rolled char-code hash table instead of `split` + `Map` in `intern`**: 94 → 120 ms, ~60 ms net worse. The
+  built-in `split` is a C++ scan and a JS loop cannot beat it.
+- **Bigger warm-ups** (64, 200, 400, 800, 2,000, 3,000 lines): all slower than the 16-line one — they pay more
+  compilation than they save. `round` still deoptimises once on the real data ("Insufficient type feedback" at the
+  snake's line comparison); no smaller warm-up shape found that removes it.
+- **Splitting the rebuild out of `searchRuns`** into its own function: 0.597 vs 0.602 s, inside noise. Not taken.
+- **Sentinels inside the Smi range** (`0x3fffffff` and up) instead of `1 << 30`: no difference; V8 handles both as
+  Smis here.
+- **A flag scan** (`--maglev`, `--no-lazy-feedback-allocation`, `--max-semi-space-size`, `--single-threaded`,
+  `--no-flush-bytecode`): no gain or worse, and not ours to set anyway.
+- **`package.json` with `{"type": "module"}`**: no difference; the driver already loads `main.ts` as a module.
+- **Line offsets pushed instead of interning** (a `pushBlock` that slices from the original text), **dropping the
+  four-way unroll**, **`pushBlock` as a loop over lines**: no gain or worse; the four-way interior is still the
+  fastest shape measured.
+- **Rolling two arrays instead of the trace** (round 2's closest miss, re-measured rather than re-attempted): the
+  search's warm time goes 124 → 113 ms, -9%, but the path still has to be recorded to rebuild the script, and
+  every encoding tried in round 2 paid the saving back. With the trace the search is 232 ms cold in this round; the
+  rolling version would have to record and still come out ahead after the extra 100 ms of encoding, which it did
+  not. Not re-attempted.
+
+## Round 2's list, re-checked
+
+- **Rolling arrays**: re-measured, still not worth it (above).
+- **`Uint16Array` trace**: not re-tried; the dead value alone breaks it (round 2's note stands).
+- **Pre-optimising at load with a big synthetic diff**: replaced by change 15, which is much smaller and does help;
+  the big ones are still slower.
+- **V8 flags beyond the baseline's**: re-scanned, nothing.
+
+## Measured (round 3)
+
+| what | result |
+| --- | --- |
+| practice set, the kit's scorer | 4/4, `{"passed":1,"cases_passed":4,"cases_total":4}`, L1 regrade reproduced byte for byte |
+| practice set, `answers.json` against rounds 1 and 2 | byte-identical, sha256 `2009ac33…f8120bb6` |
+| practice set, end to end, 7 interleaved runs | **0.614 s** (0.608–0.622) against round 2's **0.723 s** (0.715–0.748) = **-15.1%**, against the baseline's **1.493 s** (1.474–1.505) = **2.43x** |
+| 16 fresh seeds × 4 cases (`program/generator/draw.ts`), against the generator's oracle | **64/64 identical** |
+| 3,000 random tiny pairs (0–19 lines, alphabets of 2–12 symbols, `\n`, `\r\n`, bare last lines, identical texts) | **3,000/3,000 identical** |
+| 2,000 random pairs of up to 40 lines over 1–5 distinct lines (ties everywhere), 400 of up to 300 lines | **2,400/2,400 identical** |
+| the input that hangs round 2's entry (`"\ncddcbabb\r\n"` vs `"acbdcb\n\rdd"`) | answers, byte-identical to the reference |
+| two runs of `main.ts` | identical byte for byte |
+| repository size | 6 files, 53,028 bytes, against the 1 MiB cap |

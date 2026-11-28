@@ -35,10 +35,18 @@
 //     too, and the whole choice is two comparisons.
 //   - it walks every snake with three tests per line. Here each text's middle ends in a sentinel that no line
 //     can equal, and the two sentinels differ, so "past the end of either text" is one comparison: the snake
-//     walks on the line comparison alone.
+//     walks on the line comparison alone. A diagonal with both parents dead is the one place that is not
+//     enough — its snake would start past both ends and never stop — so it is written dead, as makefun-diff's
+//     undefined is, on a test a round.
 //   - it tests "is this the end" on every diagonal. Here the search tests it once per round, on the one
 //     diagonal both ends can meet on, after that round's diagonals are all written.
 //   - it writes its patch through a per-line helper. Here the writer pushes one string per line and joins once.
+//   - its one huge diffPatch and one huge search loop are compiled whole, on the first case, while they are
+//     still running: V8's on-stack replacement has only seen part of the types by then, so it deoptimises and
+//     recompiles them, several rounds of it per case. Here the per-round work is a function of its own and the
+//     patch phases are functions of their own, so each is small enough to compile quickly and has been called
+//     thousands of times, with every branch seen, before it is hot; a tiny diff at load gives them that first
+//     pass of feedback.
 // Everything else — the prefix and suffix, the tie-break (the deletion when both candidates reach one point),
 // the hunk rule, the "%" marker — is makefun-diff 1.0.0's, unchanged.
 
@@ -127,6 +135,147 @@ function growTrace(need) {
 }
 
 /**
+ * One round of the search: round d's diagonals are written into the trace block at `base` from round d - 1's
+ * block at `prevAt` (diagonal j at slot j + 1), and the return value is the j of the one diagonal both ends
+ * can meet on when this round reaches both ends, or -1. `A` and `B` are the two middles, one line past each
+ * end holding its sentinel.
+ */
+function round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar) {
+  T[base] = HUGE;
+  let hit = -1;
+  let nx;
+  let ny;
+  // j = 0 (diagonal -d): no k - 1 path exists, so only an insertion can reach it.
+  let ap = T[prevAt + 1];
+  // Only an insertion into a parent inside both middles can reach this diagonal; a dead parent, or one whose
+  // insertion would land past the end of the new text, leaves the diagonal dead like makefun-diff's undefined.
+  if (ap + d < M && ap < N1 + 1) {
+    nx = ap;
+    ny = nx + d;
+    while (A[nx + 1] === B[ny + 1]) {
+      nx++;
+      ny++;
+    }
+    T[base + 1] = nx;
+    if (nx === N1 && ny === M1) hit = 0;
+  } else {
+    T[base + 1] = HUGE;
+  }
+  // The interior: both parents exist. Four diagonals a turn: each one's k - 1 parent is the one before
+  // it's k + 1 parent, so the four share three loads, and the loop's own bookkeeping is paid once for four.
+  if (hit < 0 && d > 1) {
+    let k = -d + 2;
+    let j = 1;
+    const quad = d - 3;
+    for (; j < quad; j += 4, k += 8) {
+      const rp1 = T[prevAt + j];
+      const ap1 = T[prevAt + j + 1];
+      const xd1 = rp1 + 1;
+      const bd1 = xd1 <= N1 ? xd1 : -2;
+      const bi1 = ap1 - k <= M1 ? ap1 : -2;
+      let n1 = bd1 >= bi1 ? xd1 : ap1;
+      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
+      if (n1 > N1) T[base + j + 1] = HUGE;
+      else {
+      let y1 = n1 - k;
+      while (A[n1 + 1] === B[y1 + 1]) {
+        n1++;
+        y1++;
+      }
+      T[base + j + 1] = n1;
+      }
+      const ap2 = T[prevAt + j + 2];
+      const k2 = k + 2;
+      const xd2 = ap1 + 1;
+      const bd2 = xd2 <= N1 ? xd2 : -2;
+      const bi2 = ap2 - k2 <= M1 ? ap2 : -2;
+      let n2 = bd2 >= bi2 ? xd2 : ap2;
+      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
+      if (n2 > N1) T[base + j + 2] = HUGE;
+      else {
+      let y2 = n2 - k2;
+      while (A[n2 + 1] === B[y2 + 1]) {
+        n2++;
+        y2++;
+      }
+      T[base + j + 2] = n2;
+      }
+      const ap3 = T[prevAt + j + 3];
+      const k3 = k + 4;
+      const xd3 = ap2 + 1;
+      const bd3 = xd3 <= N1 ? xd3 : -2;
+      const bi3 = ap3 - k3 <= M1 ? ap3 : -2;
+      let n3 = bd3 >= bi3 ? xd3 : ap3;
+      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
+      if (n3 > N1) T[base + j + 3] = HUGE;
+      else {
+      let y3 = n3 - k3;
+      while (A[n3 + 1] === B[y3 + 1]) {
+        n3++;
+        y3++;
+      }
+      T[base + j + 3] = n3;
+      }
+      const ap4 = T[prevAt + j + 4];
+      const k4 = k + 6;
+      const xd4 = ap3 + 1;
+      const bd4 = xd4 <= N1 ? xd4 : -2;
+      const bi4 = ap4 - k4 <= M1 ? ap4 : -2;
+      let n4 = bd4 >= bi4 ? xd4 : ap4;
+      // Both parents dead: the diagonal is dead too, and a snake from past the end would never stop.
+      if (n4 > N1) T[base + j + 4] = HUGE;
+      else {
+      let y4 = n4 - k4;
+      while (A[n4 + 1] === B[y4 + 1]) {
+        n4++;
+        y4++;
+      }
+      T[base + j + 4] = n4;
+      }
+    }
+    for (; j < d; j++, k += 2) {
+      const rp = T[prevAt + j];
+      ap = T[prevAt + j + 1];
+      const xd = rp + 1;
+      const byDeletion = xd <= N1 ? xd : -2;
+      const byInsertion = ap - k <= M1 ? ap : -2;
+      nx = byDeletion >= byInsertion ? xd : ap;
+      if (nx > N1) T[base + j + 1] = HUGE;
+      else {
+        ny = nx - k;
+        while (A[nx + 1] === B[ny + 1]) {
+          nx++;
+          ny++;
+        }
+        T[base + j + 1] = nx;
+      }
+    }
+    // The star diagonal of this round, when it is an interior one: the only one tested.
+    if (((kStar + d) & 1) === 0) {
+      const jStar = (kStar + d) >> 1;
+      if (jStar >= 1 && jStar < d && T[base + jStar + 1] === N1) hit = jStar;
+    }
+  }
+  // j = d (diagonal d): no k + 1 path exists, so only a deletion can reach it.
+  if (hit < 0) {
+    const rp = T[prevAt + d];
+    nx = rp + 1;
+    if (nx <= N1) {
+      ny = nx - d;
+      while (A[nx + 1] === B[ny + 1]) {
+        nx++;
+        ny++;
+      }
+      T[base + d + 1] = nx;
+      if (nx === N1 && ny === M1) hit = d;
+    } else {
+      T[base + d + 1] = rp + 2;
+    }
+  }
+  return hit;
+}
+
+/**
  * The runs of the edit script of a[aStart..aEnd) into b[bStart..bEnd), written to runKind/runCount from 1,
  * as (kind, count) in order. Returns how many runs were written. a[aEnd] and b[bEnd] must hold END_A and
  * END_B: the search reads one line past its middle and must stop there.
@@ -189,117 +338,7 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
       growTrace(need);
       T = trace;
     }
-    T[base] = HUGE;
-    let hit = -1;
-    let nx;
-    let ny;
-    // j = 0 (diagonal -d): no k - 1 path exists, so only an insertion can reach it.
-    let ap = T[prevAt + 1];
-    // A dead parent (past the end of the old text) must never start a snake: it would run off the sentinels.
-    if (ap + d !== M && ap < N1 + 1) {
-      nx = ap;
-      ny = nx + d;
-      while (A[nx + 1] === B[ny + 1]) {
-        nx++;
-        ny++;
-      }
-      T[base + 1] = nx;
-      if (nx === N1 && ny === M1) hit = 0;
-    } else {
-      T[base + 1] = T[prevAt] + 1;
-    }
-    // The interior: both parents exist. Four diagonals a turn: each one's k - 1 parent is the one before
-    // it's k + 1 parent, so the four share three loads, and the loop's own bookkeeping is paid once for four.
-    if (hit < 0 && d > 1) {
-      let k = -d + 2;
-      let j = 1;
-      const quad = d - 3;
-      for (; j < quad; j += 4, k += 8) {
-        const rp1 = T[prevAt + j];
-        const ap1 = T[prevAt + j + 1];
-        const xd1 = rp1 + 1;
-        const bd1 = xd1 <= N1 ? xd1 : -2;
-        const bi1 = ap1 - k <= M1 ? ap1 : -2;
-        let n1 = bd1 >= bi1 ? xd1 : ap1;
-        let y1 = n1 - k;
-        while (A[n1 + 1] === B[y1 + 1]) {
-          n1++;
-          y1++;
-        }
-        const ap2 = T[prevAt + j + 2];
-        const k2 = k + 2;
-        const xd2 = ap1 + 1;
-        const bd2 = xd2 <= N1 ? xd2 : -2;
-        const bi2 = ap2 - k2 <= M1 ? ap2 : -2;
-        let n2 = bd2 >= bi2 ? xd2 : ap2;
-        let y2 = n2 - k2;
-        while (A[n2 + 1] === B[y2 + 1]) {
-          n2++;
-          y2++;
-        }
-        const ap3 = T[prevAt + j + 3];
-        const k3 = k + 4;
-        const xd3 = ap2 + 1;
-        const bd3 = xd3 <= N1 ? xd3 : -2;
-        const bi3 = ap3 - k3 <= M1 ? ap3 : -2;
-        let n3 = bd3 >= bi3 ? xd3 : ap3;
-        let y3 = n3 - k3;
-        while (A[n3 + 1] === B[y3 + 1]) {
-          n3++;
-          y3++;
-        }
-        const ap4 = T[prevAt + j + 4];
-        const k4 = k + 6;
-        const xd4 = ap3 + 1;
-        const bd4 = xd4 <= N1 ? xd4 : -2;
-        const bi4 = ap4 - k4 <= M1 ? ap4 : -2;
-        let n4 = bd4 >= bi4 ? xd4 : ap4;
-        let y4 = n4 - k4;
-        while (A[n4 + 1] === B[y4 + 1]) {
-          n4++;
-          y4++;
-        }
-        T[base + j + 1] = n1;
-        T[base + j + 2] = n2;
-        T[base + j + 3] = n3;
-        T[base + j + 4] = n4;
-      }
-      for (; j < d; j++, k += 2) {
-        const rp = T[prevAt + j];
-        ap = T[prevAt + j + 1];
-        const xd = rp + 1;
-        const byDeletion = xd <= N1 ? xd : -2;
-        const byInsertion = ap - k <= M1 ? ap : -2;
-        nx = byDeletion >= byInsertion ? xd : ap;
-        ny = nx - k;
-        while (A[nx + 1] === B[ny + 1]) {
-          nx++;
-          ny++;
-        }
-        T[base + j + 1] = nx;
-      }
-      // The star diagonal of this round, when it is an interior one: the only one tested.
-      if (((kStar + d) & 1) === 0) {
-        const jStar = (kStar + d) >> 1;
-        if (jStar >= 1 && jStar < d && T[base + jStar + 1] === N1) hit = jStar;
-      }
-    }
-    // j = d (diagonal d): no k + 1 path exists, so only a deletion can reach it.
-    if (hit < 0) {
-      const rp = T[prevAt + d];
-      nx = rp + 1;
-      if (nx <= N1) {
-        ny = nx - d;
-        while (A[nx + 1] === B[ny + 1]) {
-          nx++;
-          ny++;
-        }
-        T[base + d + 1] = nx;
-        if (nx === N1 && ny === M1) hit = d;
-      } else {
-        T[base + d + 1] = rp + 2;
-      }
-    }
+    const hit = round(T, prevAt, base, d, A, B, N, M, N1, M1, kStar);
     if (hit >= 0) {
       foundD = d;
       foundJ = hit;
@@ -395,6 +434,107 @@ function pushBlock(out, lines, from, to, mark, bare) {
   else if (len > 1) out.push(mark + lines.slice(from, to).join('\n' + mark) + '\n');
 }
 
+/**
+ * The change runs of the script: each a stretch of deletions and insertions between two kept lines, at old
+ * line o and new line p, in four parallel arrays, with the deleted and inserted totals.
+ */
+function collectChanges(first, last) {
+  const changeO = [];
+  const changeP = [];
+  const changeDels = [];
+  const changeIns = [];
+  let o = 0;
+  let p = 0;
+  let deleted = 0;
+  let inserted = 0;
+  for (let i = first; i < last; i++) {
+    const kind = runKind[i];
+    const count = runCount[i];
+    if (kind === KEEP) {
+      o += count;
+      p += count;
+      continue;
+    }
+    const at = changeO.length - 1;
+    let c;
+    if (at >= 0 && changeO[at] + changeDels[at] === o && changeP[at] + changeIns[at] === p) {
+      c = at;
+    } else {
+      c = changeO.length;
+      changeO.push(o);
+      changeP.push(p);
+      changeDels.push(0);
+      changeIns.push(0);
+    }
+    if (kind === DELETE) {
+      changeDels[c] += count;
+      o += count;
+      deleted += count;
+    } else {
+      changeIns[c] += count;
+      p += count;
+      inserted += count;
+    }
+  }
+  return { changeO, changeP, changeDels, changeIns, deleted, inserted };
+}
+
+/** The hunks: change runs at most 2 * CONTEXT kept lines apart share one. */
+function buildHunks(changes) {
+  const changeO = changes.changeO;
+  const changeDels = changes.changeDels;
+  const hunkStart = [];
+  const hunkEnd = [];
+  let hunk = -1;
+  for (let c = 0; c < changeO.length; c++) {
+    if (hunk >= 0) {
+      const prevChange = hunkEnd[hunk] - 1;
+      if (changeO[c] - (changeO[prevChange] + changeDels[prevChange]) <= 2 * CONTEXT) {
+        hunkEnd[hunk] = c + 1;
+        continue;
+      }
+    }
+    hunk++;
+    hunkStart.push(c);
+    hunkEnd.push(c + 1);
+  }
+  return { hunkStart, hunkEnd };
+}
+
+/** The patch: the header, then each hunk's "@" line and the lines it covers. */
+function writePatch(a, b, oldText, newText, n, m, changes, hunks) {
+  const changeO = changes.changeO;
+  const changeP = changes.changeP;
+  const changeDels = changes.changeDels;
+  const changeIns = changes.changeIns;
+  const hunkStart = hunks.hunkStart;
+  const hunkEnd = hunks.hunkEnd;
+
+  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunkStart.length} deleted=${changes.deleted} inserted=${changes.inserted}\n`];
+  const oldBareAt = n > 0 && oldText.charCodeAt(oldText.length - 1) !== 10 ? n - 1 : -1;
+  const newBareAt = m > 0 && newText.charCodeAt(newText.length - 1) !== 10 ? m - 1 : -1;
+  for (let h = 0; h < hunkStart.length; h++) {
+    const firstChange = hunkStart[h];
+    const lastChange = hunkEnd[h] - 1;
+    const oldStart = Math.max(0, changeO[firstChange] - CONTEXT);
+    const newStart = changeP[firstChange] - (changeO[firstChange] - oldStart);
+    const after = Math.min(CONTEXT, n - (changeO[lastChange] + changeDels[lastChange]));
+    const oldEnd = changeO[lastChange] + changeDels[lastChange] + after;
+    const newEnd = changeP[lastChange] + changeIns[lastChange] + after;
+    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
+    let at = oldStart;
+    for (let c = firstChange; c <= lastChange; c++) {
+      const delEnd = changeO[c] + changeDels[c];
+      pushBlock(out, a, at, changeO[c], '=', oldBareAt);
+      pushBlock(out, a, changeO[c], delEnd, '-', oldBareAt);
+      pushBlock(out, b, changeP[c], changeP[c] + changeIns[c], '+', newBareAt);
+      at = delEnd;
+    }
+    pushBlock(out, a, at, oldEnd, '=', oldBareAt);
+  }
+  return out.join('');
+}
+
 /** makefun-diff 1.0.0's patch of input.old into input.new (the header). */
 export function diffPatch(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
@@ -438,86 +578,17 @@ export function diffPatch(input) {
     last++;
   }
 
-  // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
-  const changeO = [];
-  const changeP = [];
-  const changeDels = [];
-  const changeIns = [];
-  let o = 0;
-  let p = 0;
-  let deleted = 0;
-  let inserted = 0;
-  for (let i = first; i < last; i++) {
-    const kind = runKind[i];
-    const count = runCount[i];
-    if (kind === KEEP) {
-      o += count;
-      p += count;
-      continue;
-    }
-    const at = changeO.length - 1;
-    let c;
-    if (at >= 0 && changeO[at] + changeDels[at] === o && changeP[at] + changeIns[at] === p) {
-      c = at;
-    } else {
-      c = changeO.length;
-      changeO.push(o);
-      changeP.push(p);
-      changeDels.push(0);
-      changeIns.push(0);
-    }
-    if (kind === DELETE) {
-      changeDels[c] += count;
-      o += count;
-      deleted += count;
-    } else {
-      changeIns[c] += count;
-      p += count;
-      inserted += count;
-    }
-  }
-
-  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one.
-  const hunkStart = [];
-  const hunkEnd = [];
-  let hunk = -1;
-  for (let c = 0; c < changeO.length; c++) {
-    if (hunk >= 0) {
-      const prevChange = hunkEnd[hunk] - 1;
-      if (changeO[c] - (changeO[prevChange] + changeDels[prevChange]) <= 2 * CONTEXT) {
-        hunkEnd[hunk] = c + 1;
-        continue;
-      }
-    }
-    hunk++;
-    hunkStart.push(c);
-    hunkEnd.push(c + 1);
-  }
-
-  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunkStart.length} deleted=${deleted} inserted=${inserted}\n`];
-  const oldBareAt = n > 0 && oldText.charCodeAt(oldText.length - 1) !== 10 ? n - 1 : -1;
-  const newBareAt = m > 0 && newText.charCodeAt(newText.length - 1) !== 10 ? m - 1 : -1;
-  for (let h = 0; h < hunkStart.length; h++) {
-    const firstChange = hunkStart[h];
-    const lastChange = hunkEnd[h] - 1;
-    const oldStart = Math.max(0, changeO[firstChange] - CONTEXT);
-    const newStart = changeP[firstChange] - (changeO[firstChange] - oldStart);
-    const after = Math.min(CONTEXT, n - (changeO[lastChange] + changeDels[lastChange]));
-    const oldEnd = changeO[lastChange] + changeDels[lastChange] + after;
-    const newEnd = changeP[lastChange] + changeIns[lastChange] + after;
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
-    let at = oldStart;
-    for (let c = firstChange; c <= lastChange; c++) {
-      const delEnd = changeO[c] + changeDels[c];
-      pushBlock(out, a, at, changeO[c], '=', oldBareAt);
-      pushBlock(out, a, changeO[c], delEnd, '-', oldBareAt);
-      pushBlock(out, b, changeP[c], changeP[c] + changeIns[c], '+', newBareAt);
-      at = delEnd;
-    }
-    pushBlock(out, a, at, oldEnd, '=', oldBareAt);
-  }
-  return out.join('');
+  const changes = collectChanges(first, last);
+  const hunks = buildHunks(changes);
+  return writePatch(a, b, oldText, newText, n, m, changes, hunks);
 }
+
+
+// A tiny diff, run at load: the hot functions meet every branch once, with the same types the real cases
+// use, so V8 optimises them with complete feedback instead of deoptimising mid-case.
+const WARM_OLD = 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\n';
+const WARM_NEW = 'a\nb\nX\nd\ne\nf\ng\nh\ni\nj\nY\nl\nm\nn\no\np\nq';
+for (let i = 0; i < 40; i++) diffPatch({ old: i % 2 === 0 ? WARM_OLD : WARM_NEW, new: i % 2 === 0 ? WARM_NEW : WARM_OLD });
 
 /** makefun-diff 1.0.0's answer for one case's input. */
 export function run(input) {
