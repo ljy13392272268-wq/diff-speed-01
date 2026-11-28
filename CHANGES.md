@@ -85,3 +85,97 @@ Local: node 22.23.4, 2 vCPU Debian container, CPU time as `user + sys` of the wh
 - **Dropping the second end test from the snake's `while`** (a sentinel at each end instead): it answers wrong as soon
   as a suffix leaves a real line at the end of the middle, and on a 27k-line case the search then walks to
   `maxEdit` and runs out of memory. Not taken.
+
+---
+
+# Round 2 (2026-11-28): the same gate, four changes to the search, and where the time is
+
+Every answer is still makefun-diff 1.0.0's patch, byte for byte: the practice set's `answers.json` is byte-identical
+to round 1's, sha256 `2009ac33…f8120bb6`. What was bought is CPU time — 0.907 s → **0.822 s** on the practice set on
+this machine (`taskset -c 0`, `user + sys` of the whole `node main.ts`, medians of 5 interleaved runs), i.e. **-9.4%**,
+against the house baseline's 1.861 s (**2.27x**).
+
+## Changes
+
+9. **The snake is stopped by an end sentinel a side, not by two bound tests.** `A` now carries one slot past the
+   middle holding `END_A = 0x7ffffffe`, `B` one holding `END_B = 0x7fffffff`; no line id can equal either (ids stay
+   below 1 << 29) and the two differ, so a snake can never walk past both ends at once. The interior's
+   `while (nx < N1 && ny < M1 && A[nx + 1] === B[ny + 1])` becomes `while (A[nx + 1] === B[ny + 1])`. *Gate:* it stops
+   on exactly the steps the two bound tests stopped on — at `nx = N1` the old side reads `END_A` against a line id or
+   `END_B`, at `ny = M1` the new side reads `END_B` against a line id or `END_A`, and while both are inside they are
+   line ids compared as before. *Time:* two comparisons off every snake step, and the snakes are where the steps are.
+10. **Only the star diagonal is tested for the hit, once a round.** A path can reach both ends only on the diagonal
+   `kStar = N1 - M1`, so `jStar = (kStar + d) >> 1`, when `(kStar + d)` is even, is the only diagonal a hit can end
+   on. The interior loop no longer tests anything; the round writes itself out and one test reads `C[jStar + 1] === N1`
+   afterwards. *Gate:* the same test on the same diagonal, after the round instead of inside it; the diagonals past the
+   hit are computed and never read, which is what the reference's early `break` leaves behind too. *Time:* two
+   comparisons and a branch off every diagonal.
+11. **Four diagonals a turn in the interior.** Diagonal `j`'s `k - 1` parent is diagonal `j - 1`'s `k + 1` parent, so
+   four in a row share three loads and pay the loop's own bookkeeping once for four. *Gate:* each of the four keeps its
+   own `k`, its own two candidate tests and its own snake; only the counter and the address arithmetic are shared.
+   *Time:* warm microbenchmark 5.57 → 4.84 ns a step (8-way measured 4.54–5.05, not worth twice the code).
+12. **A dead parent never starts a snake.** `searchRuns`'s `j = 0` branch is the one place a diagonal can be reached
+   by an insertion alone, and so the one place a parent past the end of the old text could be fed to a snake; it now
+   checks `ap < N1 + 1` before it walks. *Gate:* on every input seen the check is a no-op (a diagonal only reaches the
+   bottom of the new text long after the hit); it is there so that a case that did would stop instead of walking off
+   the sentinels. *Time:* one comparison a round, below measurement.
+
+## Where the 0.82 s goes
+
+Cold process, one run of the practice set, segments timed inside `solve.js` (`hrtime` around intern, search, rebuild,
+patch) and around `main.ts`'s own work:
+
+| segment | ms, four cases |
+| --- | --- |
+| read `cases.json` + `JSON.parse` | 90 |
+| `intern` (two `split`s and one shared `Map` a case) | 108 |
+| `searchRuns` | 324 |
+| path rebuild + patch assembly + `join` | 32 |
+| `JSON.stringify` of the answers | 28 |
+| node start, type stripping, module load | ~50 |
+
+The search is 28.14 M diagonal steps for the four cases (edit distances 3793, 3979, 3477, 3739), ~11.5 ns a step cold.
+Two things explain it: the snakes (a step is a loop over equal lines, not one comparison), and the tiering — the same
+four cases in one warm process run 34/37/29/32 ms instead of 79–85 ms, so roughly 200 ms of a cold run is
+Sparkplug/Maglev/TurboFan and the deopts before them, not the algorithm.
+
+## Tried, and not kept (round 2)
+
+- **Rolling the search's two arrays** (`prev`/`cur`, swapped a round, 216 KB a side) instead of writing every round
+  into the trace: the search alone drops from 324 ms to ~190 ms, because a case stops writing 29 MB and reading it
+  back — the whole run measured **0.657 s** against 0.824 s. It cannot be kept as it stands: the trace *is* where the
+  script comes from, so the path still has to be recorded, and every encoding tried paid the 130–170 ms back:
+  one byte a diagonal (which parent the diagonal took, replayed afterwards) **0.891 s**; four decisions a byte, packed
+  in the interior loop **0.808 s**; thirty-two decisions a word, accumulated in a register **0.796 s**; and a control
+  that stores a constant byte a round (answers wrong, timing only) 0.676 s — so the store is nearly free and the
+  packing arithmetic is the cost. Net: 0.796–0.808 s against the 0.822 s that keeps the trace, inside this machine's
+  ±2% run-to-run noise, for a rewrite of the search's core. Not taken.
+- **`Uint16Array` for the trace** (positions fit 16 bits, half the bytes): a round-0 snake that reaches nothing stores
+  `-1`, which wraps to `0xFFFF` and reads back as "past the end", so it answers wrong; an offset encoding to fix that
+  puts a subtraction on every parent load. Not taken.
+- **Pre-optimising the search at module load** with a synthetic diff (600/1200/2400 lines): 0.851/0.841/0.849 s
+  against 0.831 s without — still no; the deopts it aims at cost less than the work.
+- **V8 flags beyond the baseline's** (`--no-lazy-feedback-allocation` -1.2%, `+--maglev` -2.8% inside noise,
+  `--always-sparkplug` slower, `--no-opt` 2.34 s): not worth it, and the driver stays the baseline's.
+
+## Round 1's "Tried, and not kept", re-checked
+
+- **Two diagonals interleaved per turn** (2.2% faster, "twice the code and a hit test per half"): the hit test is what
+  made it expensive, and change 10 takes it out of the loop entirely. Re-done as four diagonals a turn (change 11) and
+  taken; it is part of the -9.4%.
+- **Dropping the second end test from the snake's `while`**: round 1 gave up because one shared sentinel let a snake
+  run past both ends. Two *different* sentinels (change 9) is the fix; taken.
+- **A bound-only pass, then a banded traced pass**: still two passes over the same diagonals. Not re-tried.
+- **A char-code hash table instead of `Map` for interning**: intern is 108 ms of 822 ms, the largest piece after the
+  search, but round 1 measured the hand-rolled table slower and nothing here changes that arithmetic.
+
+## Measured (round 2)
+
+| what | result |
+| --- | --- |
+| practice set, the kit's scorer | 4/4, `{"passed":1,"cases_passed":4,"cases_total":4}` |
+| practice set, `answers.json` against round 1's | byte-identical, sha256 `2009ac33…f8120bb6` |
+| practice set, end to end, 5 interleaved runs | **0.822 s** (0.814–0.838) against the baseline's **1.861 s** (1.849–1.882) = **2.27x**; round 1's code on the same runs 0.907 s (0.894–0.928), so **-9.4%** |
+| 16 fresh seeds × 4 cases from `program/generator/draw.ts`, against the generator's oracle | **64/64 identical** |
+| one of those instances, two runs of `main.ts` | identical, sha256 `ba84c172…349ada5` |
+| repository size | 40,370 bytes across its 7 files, against the 1 MiB cap |

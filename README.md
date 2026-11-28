@@ -18,7 +18,9 @@ line that had no newline are its too.
 What is mine is only how that rule is carried out: every line is interned to an integer id once through one shared
 table, the search keeps its diagonals dense in flat `Int32Array`s (round `d`'s diagonal `j` at slot `j + 1`, so a
 step reads two adjacent words) with a huge sentinel standing in for an absent diagonal, each round's diagonals are
-written straight into the trace the script is rebuilt from, and the patch is assembled in runs and joined once.
+written straight into the trace the script is rebuilt from, the snake is stopped by an end sentinel a side instead of
+two bound tests, the one diagonal a path can reach both ends on is tested for the hit once a round instead of every
+diagonal in it, the interior walks four diagonals a turn, and the patch is assembled in runs and joined once.
 
 ## Run it
 

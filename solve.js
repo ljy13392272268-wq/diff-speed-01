@@ -33,6 +33,11 @@
 //   - it tests each candidate with a chain of undefined and end checks. Here an absent diagonal is a huge
 //     oldPos, so the one "past the end of the old text" test that rejects a deletion at the edge rejects it
 //     too, and the whole choice is two comparisons.
+//   - it walks every snake with three tests per line. Here each text's middle ends in a sentinel that no line
+//     can equal, and the two sentinels differ, so "past the end of either text" is one comparison: the snake
+//     walks on the line comparison alone.
+//   - it tests "is this the end" on every diagonal. Here the search tests it once per round, on the one
+//     diagonal both ends can meet on, after that round's diagonals are all written.
 //   - it writes its patch through a per-line helper. Here the writer pushes one string per line and joins once.
 // Everything else — the prefix and suffix, the tie-break (the deletion when both candidates reach one point),
 // the hunk rule, the "%" marker — is makefun-diff 1.0.0's, unchanged.
@@ -49,6 +54,14 @@ const INSERT = 2;
  * past the last old line" test that rejects a deletion at the edge rejects it too, with no test of its own.
  */
 const HUGE = 1 << 30;
+
+/**
+ * The two end-of-text sentinels the search walks its snakes into: one per text, distinct, and no line id is
+ * either (ids are twice a line's number, plus its newline bit). A snake stops when either pointer reaches its
+ * text's sentinel, which is exactly "the next line is past the end of that text".
+ */
+const END_A = 0x7ffffffe;
+const END_B = 0x7fffffff;
 
 // Scratch buffers, reused from one run() to the next. Nothing of one case's answer survives into another's:
 // every search overwrites the slots it reads and every output string is built anew. The snapshot starts wide
@@ -75,13 +88,14 @@ export function tokenize(text) {
  * A text's lines as integer ids: equal lines (the same code units, their "\n" or its absence included) get
  * one id. The id is the number `seen` gives a line's text times two, plus one when the line carries its
  * "\n" — so a last line with no newline never equals a line with one. Both texts of a case share one `seen`,
- * so a line of the old text and the same line of the new one carry the same id.
+ * so a line of the old text and the same line of the new one carry the same id. One slot past the last line
+ * is left for the search's end-of-text sentinel.
  */
 function intern(text, seen) {
   const parts = text.split('\n');
   const last = parts.length - 1;
   const n = parts[last] === '' ? last : last + 1;
-  const ids = new Int32Array(n);
+  const ids = new Int32Array(n + 1);
   for (let i = 0; i < last; i++) {
     const body = parts[i];
     let id = seen.get(body);
@@ -100,7 +114,7 @@ function intern(text, seen) {
     }
     ids[last] = id << 1;
   }
-  return { parts, ids };
+  return { parts, ids, n };
 }
 
 /** Grows the snapshot buffer to hold at least `need` ints. */
@@ -114,7 +128,8 @@ function growTrace(need) {
 
 /**
  * The runs of the edit script of a[aStart..aEnd) into b[bStart..bEnd), written to runKind/runCount from 1,
- * as (kind, count) in order. Returns how many runs were written.
+ * as (kind, count) in order. Returns how many runs were written. a[aEnd] and b[bEnd] must hold END_A and
+ * END_B: the search reads one line past its middle and must stop there.
  *
  * The search is makefun-diff 1.0.0's: round d keeps, for every diagonal k = 2j - d, the path that reaches
  * furthest into the old text, a deletion beating an insertion when both reach one point, and follows every
@@ -123,19 +138,23 @@ function growTrace(need) {
  * d + 2, so round d + 1 reads its two parents at prev[j] and prev[j + 1] without a bounds test of its own.
  * Every round's block is kept (traceAt[d] is where it starts), because the block of round d - 1 is what
  * rebuilds one step of the script once the search has reached both ends.
+ *
+ * A path can only reach both ends on the diagonal k = N1 - M1, so no other diagonal is tested, and the test
+ * of that one is made once the round is written: a hit ends the round, and the diagonals past it in the same
+ * round are only ever read by rounds that a hit rules out.
  */
 function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
   const N = aEnd - aStart;
   const M = bEnd - bStart;
-  const A = ai.subarray(aStart, aEnd);
-  const B = bi.subarray(bStart, bEnd);
+  const A = ai.subarray(aStart, aEnd + 1);
+  const B = bi.subarray(bStart, bEnd + 1);
   const N1 = N - 1;
   const M1 = M - 1;
 
   // Round 0: the snake from (-1, -1) along diagonal 0.
   let x = -1;
   let y = -1;
-  while (x < N1 && y < M1 && A[x + 1] === B[y + 1]) {
+  while (A[x + 1] === B[y + 1]) {
     x++;
     y++;
   }
@@ -151,9 +170,10 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
 
   // Round 0 goes to the snapshot itself: slots 0..2 (HUGE, the end of the first snake, HUGE). Every later
   // round writes its diagonals straight into the snapshot, so the search never copies them.
-  trace[0] = HUGE;
-  trace[1] = x;
-  trace[2] = HUGE;
+  let T = trace;
+  T[0] = HUGE;
+  T[1] = x;
+  T[2] = HUGE;
   traceAt[0] = 0;
   let prevAt = 0;
   let traced = 3;
@@ -162,81 +182,130 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
   const kStar = N1 - M1;
   let foundD = 0;
   let foundJ = 0;
-  let foundX = 0;
   for (let d = 1; d <= maxEdit; d++) {
     const base = traced;
-    if (base + d + 3 > trace.length) growTrace(base + d + 3);
-    trace[base] = HUGE;
+    const need = base + d + 3;
+    if (need > T.length) {
+      growTrace(need);
+      T = trace;
+    }
+    T[base] = HUGE;
     let hit = -1;
-    let hitX = 0;
     let nx;
     let ny;
     // j = 0 (diagonal -d): no k - 1 path exists, so only an insertion can reach it.
-    let ap = trace[prevAt + 1];
-    if (ap + d !== M) {
+    let ap = T[prevAt + 1];
+    // A dead parent (past the end of the old text) must never start a snake: it would run off the sentinels.
+    if (ap + d !== M && ap < N1 + 1) {
       nx = ap;
       ny = nx + d;
-      while (nx < N1 && ny < M1 && A[nx + 1] === B[ny + 1]) {
+      while (A[nx + 1] === B[ny + 1]) {
         nx++;
         ny++;
       }
-      trace[base + 1] = nx;
-      if (nx === N1 && ny === M1) {
-        hit = 0;
-        hitX = nx;
-      }
+      T[base + 1] = nx;
+      if (nx === N1 && ny === M1) hit = 0;
     } else {
-      trace[base + 1] = trace[prevAt] + 1;
+      T[base + 1] = T[prevAt] + 1;
     }
-    // The interior: both parents exist.
+    // The interior: both parents exist. Four diagonals a turn: each one's k - 1 parent is the one before
+    // it's k + 1 parent, so the four share three loads, and the loop's own bookkeeping is paid once for four.
     if (hit < 0 && d > 1) {
       let k = -d + 2;
-      for (let j = 1; j < d; j++, k += 2) {
-        const rp = trace[prevAt + j];
-        ap = trace[prevAt + j + 1];
+      let j = 1;
+      const quad = d - 3;
+      for (; j < quad; j += 4, k += 8) {
+        const rp1 = T[prevAt + j];
+        const ap1 = T[prevAt + j + 1];
+        const xd1 = rp1 + 1;
+        const bd1 = xd1 <= N1 ? xd1 : -2;
+        const bi1 = ap1 - k <= M1 ? ap1 : -2;
+        let n1 = bd1 >= bi1 ? xd1 : ap1;
+        let y1 = n1 - k;
+        while (A[n1 + 1] === B[y1 + 1]) {
+          n1++;
+          y1++;
+        }
+        const ap2 = T[prevAt + j + 2];
+        const k2 = k + 2;
+        const xd2 = ap1 + 1;
+        const bd2 = xd2 <= N1 ? xd2 : -2;
+        const bi2 = ap2 - k2 <= M1 ? ap2 : -2;
+        let n2 = bd2 >= bi2 ? xd2 : ap2;
+        let y2 = n2 - k2;
+        while (A[n2 + 1] === B[y2 + 1]) {
+          n2++;
+          y2++;
+        }
+        const ap3 = T[prevAt + j + 3];
+        const k3 = k + 4;
+        const xd3 = ap2 + 1;
+        const bd3 = xd3 <= N1 ? xd3 : -2;
+        const bi3 = ap3 - k3 <= M1 ? ap3 : -2;
+        let n3 = bd3 >= bi3 ? xd3 : ap3;
+        let y3 = n3 - k3;
+        while (A[n3 + 1] === B[y3 + 1]) {
+          n3++;
+          y3++;
+        }
+        const ap4 = T[prevAt + j + 4];
+        const k4 = k + 6;
+        const xd4 = ap3 + 1;
+        const bd4 = xd4 <= N1 ? xd4 : -2;
+        const bi4 = ap4 - k4 <= M1 ? ap4 : -2;
+        let n4 = bd4 >= bi4 ? xd4 : ap4;
+        let y4 = n4 - k4;
+        while (A[n4 + 1] === B[y4 + 1]) {
+          n4++;
+          y4++;
+        }
+        T[base + j + 1] = n1;
+        T[base + j + 2] = n2;
+        T[base + j + 3] = n3;
+        T[base + j + 4] = n4;
+      }
+      for (; j < d; j++, k += 2) {
+        const rp = T[prevAt + j];
+        ap = T[prevAt + j + 1];
         const xd = rp + 1;
         const byDeletion = xd <= N1 ? xd : -2;
         const byInsertion = ap - k <= M1 ? ap : -2;
         nx = byDeletion >= byInsertion ? xd : ap;
         ny = nx - k;
-        while (nx < N1 && ny < M1 && A[nx + 1] === B[ny + 1]) {
+        while (A[nx + 1] === B[ny + 1]) {
           nx++;
           ny++;
         }
-        trace[base + j + 1] = nx;
-        if (k === kStar && nx === N1) {
-          hit = j;
-          hitX = nx;
-          break;
-        }
+        T[base + j + 1] = nx;
+      }
+      // The star diagonal of this round, when it is an interior one: the only one tested.
+      if (((kStar + d) & 1) === 0) {
+        const jStar = (kStar + d) >> 1;
+        if (jStar >= 1 && jStar < d && T[base + jStar + 1] === N1) hit = jStar;
       }
     }
     // j = d (diagonal d): no k + 1 path exists, so only a deletion can reach it.
     if (hit < 0) {
-      const rp = trace[prevAt + d];
+      const rp = T[prevAt + d];
       nx = rp + 1;
       if (nx <= N1) {
         ny = nx - d;
-        while (nx < N1 && ny < M1 && A[nx + 1] === B[ny + 1]) {
+        while (A[nx + 1] === B[ny + 1]) {
           nx++;
           ny++;
         }
-        trace[base + d + 1] = nx;
-        if (nx === N1 && ny === M1) {
-          hit = d;
-          hitX = nx;
-        }
+        T[base + d + 1] = nx;
+        if (nx === N1 && ny === M1) hit = d;
       } else {
-        trace[base + d + 1] = rp + 2;
+        T[base + d + 1] = rp + 2;
       }
     }
     if (hit >= 0) {
       foundD = d;
       foundJ = hit;
-      foundX = hitX;
       break;
     }
-    trace[base + d + 2] = HUGE;
+    T[base + d + 2] = HUGE;
     traceAt[d] = base;
     prevAt = base;
     traced = base + d + 3;
@@ -251,13 +320,13 @@ function searchRuns(ai, aStart, aEnd, bi, bStart, bEnd) {
     revCount = new Int32Array(capacity);
   }
   let steps = 0;
-  x = foundX;
+  x = N1;
   let d = foundD;
   let j = foundJ;
   while (d > 0) {
     const base = traceAt[d - 1];
-    const rp = trace[base + j];
-    const ap2 = trace[base + j + 1];
+    const rp = T[base + j];
+    const ap2 = T[base + j + 1];
     const k = 2 * j - d;
     const xd = rp + 1;
     const byDeletion = xd <= N1 ? xd : -2;
@@ -340,8 +409,8 @@ export function diffPatch(input) {
   const b = newSide.parts;
   const ai = oldSide.ids;
   const bi = newSide.ids;
-  const n = ai.length;
-  const m = bi.length;
+  const n = oldSide.n;
+  const m = newSide.n;
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
@@ -349,7 +418,13 @@ export function diffPatch(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && ai[n - 1 - suffix] === bi[m - 1 - suffix]) suffix++;
 
-  const middle = searchRuns(ai, prefix, n - suffix, bi, prefix, m - suffix);
+  // The search walks one line past each middle; both texts put a sentinel no line can equal there.
+  const aEnd = n - suffix;
+  const bEnd = m - suffix;
+  ai[aEnd] = END_A;
+  bi[bEnd] = END_B;
+
+  const middle = searchRuns(ai, prefix, aEnd, bi, prefix, bEnd);
   let first = 1;
   let last = 1 + middle;
   if (prefix > 0) {
